@@ -142,7 +142,7 @@ pub fn session_policy_document(policy: &BTreeMap<String, Value>) -> Result<Strin
 /// is configured. Without an endpoint the requests go to AWS STS; a
 /// backend that serves the STS query API on its own endpoint, as RustFS
 /// does, is addressed through it.
-fn sts_client(config: &Config, with_credentials: bool) -> aws_sdk_sts::Client {
+fn sts_client(config: &Config, with_credentials: bool) -> Result<aws_sdk_sts::Client> {
     let timeout_config = TimeoutConfig::builder()
         .connect_timeout(super::S3_CONNECT_TIMEOUT)
         .read_timeout(super::S3_READ_TIMEOUT)
@@ -168,14 +168,18 @@ fn sts_client(config: &Config, with_credentials: bool) -> aws_sdk_sts::Client {
         ));
     }
 
-    if super::is_plain_http_endpoint(config.endpoint_url.as_deref()) {
+    if let Some(pinned) =
+        crate::tls_pin::http_client(config, super::S3_CONNECT_TIMEOUT, super::S3_READ_TIMEOUT)?
+    {
+        builder = builder.http_client(pinned);
+    } else if super::is_plain_http_endpoint(config.endpoint_url.as_deref()) {
         builder = builder.http_client(SmithyHttpClientBuilder::new().build_http());
     }
     if let Some(endpoint) = &config.endpoint_url {
         builder = builder.endpoint_url(endpoint);
     }
 
-    aws_sdk_sts::Client::from_conf(builder.build())
+    Ok(aws_sdk_sts::Client::from_conf(builder.build()))
 }
 
 /// The credentials an STS answer carried, with the expiration the backend
@@ -216,7 +220,7 @@ pub async fn assume_role(
         duration_seconds, role_session_name
     );
 
-    let mut request = sts_client(config, true)
+    let mut request = sts_client(config, true)?
         .assume_role()
         .role_arn(role_arn)
         .role_session_name(role_session_name)
@@ -274,7 +278,7 @@ pub async fn assume_role_with_web_identity(
         duration_seconds, role_session_name
     );
 
-    let mut request = sts_client(config, false)
+    let mut request = sts_client(config, false)?
         .assume_role_with_web_identity()
         .web_identity_token(web_identity_token)
         .role_arn(role_arn)

@@ -80,6 +80,12 @@ urlencoding = "2.1"
 aws-smithy-runtime-api = { version = "1.23.0", default-features = false, features = ["client", "http-1x"] }
 aws-smithy-types = { version = "1.10.0", default-features = false, features = ["http-body-1-x", "rt-tokio"] }
 
+# Certificate pinning (src/tls_pin.rs); all of these already come with the SDK
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12"] }
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
+sha2 = "0.11.3"
+
 # Async runtime and utilities
 tokio = { version = "1.54.2", default-features = false, features = ["fs", "io-std", "io-util", "macros", "rt-multi-thread"] }
 
@@ -116,9 +122,6 @@ base64 = "0.23.1"
 [target.'cfg(unix)'.dependencies]
 # Nonblocking local opens let the archive paths reject special files.
 libc = "0.2"
-
-[dev-dependencies]
-sha2 = "0.11.3"
 
 [lib]
 doctest = false

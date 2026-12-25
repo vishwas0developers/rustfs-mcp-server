@@ -37,6 +37,8 @@ pub mod config;
 pub mod s3_client;
 /// MCP server and tool handlers.
 pub mod server;
+/// Server certificate pinning.
+mod tls_pin;
 /// S3 Vectors client wrapper (vector buckets, indexes, vectors).
 pub mod vector_client;
 

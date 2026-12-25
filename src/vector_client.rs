@@ -563,7 +563,11 @@ impl VectorClient {
             .timeout_config(timeout_config)
             .behavior_version(BehaviorVersion::latest());
 
-        if is_plain_http_endpoint(config.endpoint_url.as_deref()) {
+        if let Some(pinned) =
+            crate::tls_pin::http_client(config, S3_CONNECT_TIMEOUT, S3_READ_TIMEOUT)?
+        {
+            config_builder = config_builder.http_client(pinned);
+        } else if is_plain_http_endpoint(config.endpoint_url.as_deref()) {
             config_builder =
                 config_builder.http_client(SmithyHttpClientBuilder::new().build_http());
         }

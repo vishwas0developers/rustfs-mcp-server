@@ -141,6 +141,14 @@ pub struct Config {
         help = "Comma-separated tool names to hide from the tool list and refuse on call (e.g. admin_add_user,presigned_url); unknown names are ignored, and the list applies on top of --read-only"
     )]
     pub denied_tools: Vec<String>,
+
+    /// SHA-256 of the only server certificate to accept
+    #[arg(
+        long = "tls-fingerprint",
+        env = "RUSTFS_MCP_TLS_FINGERPRINT",
+        help = "SHA-256 fingerprint of the server's leaf certificate (64 hex digits, colons allowed). Only that certificate is accepted, in place of the chain and hostname checks; needs an https:// --endpoint-url and connects without any proxy"
+    )]
+    pub tls_fingerprint: Option<String>,
 }
 
 impl Config {
@@ -162,6 +170,8 @@ impl Config {
                 "AWS Secret Access Key is required. Set via --secret-access-key or AWS_SECRET_ACCESS_KEY environment variable"
             );
         }
+
+        crate::tls_pin::pin(self)?;
 
         Ok(())
     }
@@ -258,6 +268,9 @@ impl Config {
         info!("  AWS Session Token: {}", session_token_display);
         info!("  S3 Endpoint: {}", endpoint_display);
         info!("  Force Path Style: {}", self.force_path_style);
+        if self.tls_fingerprint.is_some() {
+            info!("  TLS: pinned server certificate, no proxy (HTTP(S)_PROXY is ignored)");
+        }
         info!("  Read-Only Mode: {}", self.read_only);
         info!(
             "  Admin API Tools: {}",
@@ -327,6 +340,7 @@ impl std::fmt::Debug for Config {
             .field("enable_admin", &self.enable_admin)
             .field("allowed_buckets", &self.allowed_buckets)
             .field("denied_tools", &self.denied_tools)
+            .field("tls_fingerprint", &self.tls_fingerprint)
             .finish()
     }
 }
@@ -345,6 +359,7 @@ impl Default for Config {
             enable_admin: false,
             allowed_buckets: Vec::new(),
             denied_tools: Vec::new(),
+            tls_fingerprint: None,
         }
     }
 }

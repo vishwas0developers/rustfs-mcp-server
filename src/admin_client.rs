@@ -34,14 +34,15 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use aws_smithy_http_client::Connector;
 use aws_smithy_http_client::tls;
-use aws_smithy_runtime_api::client::http::{HttpConnector, HttpConnectorSettings};
+use aws_smithy_runtime_api::client::http::{
+    HttpConnector, HttpConnectorSettings, SharedHttpConnector,
+};
 use aws_smithy_runtime_api::client::identity::Identity;
 use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::ByteStream;
 use http::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue, LOCATION};
 use serde_json::Value;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::time::{Instant, timeout_at};
@@ -182,7 +183,7 @@ pub struct AdminClient {
     base_url: String,
     /// The `host` every request is signed and sent with.
     host: HeaderValue,
-    connector: Arc<Connector>,
+    connector: SharedHttpConnector,
     identity: Identity,
     region: String,
 }
@@ -244,21 +245,25 @@ impl AdminClient {
                 .read_timeout(CONNECTOR_QUIET_TIMEOUT)
                 .build(),
         );
-        let connector = if scheme == "https" {
-            builder
-                .tls_provider(tls::Provider::Rustls(
-                    tls::rustls_provider::CryptoMode::AwsLc,
-                ))
-                .build()
+        let connector = if let Some(pin) = crate::tls_pin::pin(config)? {
+            crate::tls_pin::connector(pin, CONNECT_TIMEOUT, CONNECTOR_QUIET_TIMEOUT)?
+        } else if scheme == "https" {
+            SharedHttpConnector::new(
+                builder
+                    .tls_provider(tls::Provider::Rustls(
+                        tls::rustls_provider::CryptoMode::AwsLc,
+                    ))
+                    .build(),
+            )
         } else {
-            builder.build_http()
+            SharedHttpConnector::new(builder.build_http())
         };
 
         Ok(Self {
             base_url: format!("{scheme}://{authority}{}", uri.path().trim_end_matches('/')),
             host: HeaderValue::from_str(authority)
                 .context("The endpoint URL has characters a host header cannot carry")?,
-            connector: Arc::new(connector),
+            connector,
             identity: Credentials::new(
                 config.access_key_id(),
                 config.secret_access_key(),
@@ -436,7 +441,8 @@ impl AdminClient {
             .with_context(|| {
                 if self.base_url.starts_with("https://") {
                     "The admin endpoint could not be reached (a server certificate from a private \
-                     CA is trusted once SSL_CERT_FILE names the CA's PEM bundle)"
+                     CA is trusted once SSL_CERT_FILE names the CA's PEM bundle; with \
+                     RUSTFS_MCP_TLS_FINGERPRINT set, the server must present that certificate)"
                 } else {
                     "The admin endpoint could not be reached"
                 }
