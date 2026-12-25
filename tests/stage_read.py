@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box check of the read stage: TLS trust via SSL_CERT_FILE and read-only refusal.
+"""Black-box check of the read stage: TLS trust, certificate pinning and read-only refusal.
 
 Drives the built binary over MCP stdio against a fake HTTPS S3 endpoint on
 127.0.0.1. Needs `openssl` on PATH. Run after `cargo build --release --locked`:
@@ -7,6 +7,7 @@ Drives the built binary over MCP stdio against a fake HTTPS S3 endpoint on
     python tests/stage_read.py
 """
 
+import hashlib
 import http.server
 import json
 import os
@@ -35,7 +36,8 @@ def make_cert(directory, name, ca="FALSE", san="IP:127.0.0.1"):
     key, cert = directory / f"{name}.key", directory / f"{name}.pem"
     command = [
         shutil.which("openssl") or "openssl", "req", "-x509", "-newkey", "rsa:2048",
-        "-nodes", "-days", "2", "-subj", "/CN=127.0.0.1",
+        "-nodes", "-subj", "/CN=127.0.0.1",
+        "-not_before", "20260101000000Z", "-not_after", "20990101000000Z",
         "-keyout", str(key), "-out", str(cert),
         "-addext", f"basicConstraints=critical,CA:{ca}",
     ]
@@ -43,6 +45,10 @@ def make_cert(directory, name, ca="FALSE", san="IP:127.0.0.1"):
         command += ["-addext", f"subjectAltName={san}"]
     subprocess.run(command, check=True, capture_output=True)
     return cert, key
+
+
+def fingerprint(cert):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
 
 
 class FakeS3:
@@ -215,6 +221,7 @@ class StageReadTest(unittest.TestCase):
                 fake.url, cert[0],
                 [("list_buckets", {}), ("create_bucket", {"bucket_name": "zz-new"}), ("admin_server_info", {})],
                 command=("node", str(ROOT / "launch.js")),
+                RUSTFS_MCP_TLS_FINGERPRINT=fingerprint(cert[0]),
                 RUSTFS_MCP_READ_ONLY="false", RUSTFS_MCP_ENABLE_ADMIN="true",
             )
         finally:
@@ -223,6 +230,74 @@ class StageReadTest(unittest.TestCase):
         self.assertIn("read-only mode", replies[1]["error"]["message"])
         self.assertIn("admin API tools are disabled", replies[2]["error"]["message"])
         self.assertEqual(fake.requests, ["GET"])
+
+    def test_launcher_refuses_to_start_without_a_pin(self):
+        result = subprocess.run(
+            ["node", str(ROOT / "launch.js")], env=clean_env("https://127.0.0.1:9", None),
+            input="", capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("RUSTFS_MCP_TLS_FINGERPRINT", result.stderr)
+
+    # One tool per client a read-only server sends requests with: S3, the
+    # signed extension client, S3 Vectors.
+    PINNED_CALLS = [
+        ("list_buckets", {}),
+        ("get_bucket_replication_metrics", {"bucket_name": "zz-test-bucket"}),
+        ("list_vector_buckets", {}),
+    ]
+
+    def test_pin_accepts_ca_true_certificate_on_every_client_and_ignores_proxies(self):
+        cert = make_cert(self.dir, "pinned", ca="TRUE")
+        digest = fingerprint(cert[0])
+        colons = ":".join(digest[i:i + 2] for i in range(0, 64, 2)).upper()
+        for value in (digest, colons):
+            fake = FakeS3(*cert)
+            try:
+                replies = call_tools(
+                    fake.url, None, self.PINNED_CALLS, RUSTFS_MCP_TLS_FINGERPRINT=value,
+                    HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+                    ALL_PROXY="http://127.0.0.1:9",
+                )
+            finally:
+                fake.close()
+            self.assertIn("zz-test-bucket", json.dumps(replies[0]))
+            self.assertEqual(len(fake.requests), len(self.PINNED_CALLS), fake.requests)
+
+    def test_pin_refuses_a_lookalike_certificate_before_any_request(self):
+        real = make_cert(self.dir, "real", ca="TRUE")
+        # Same subject, SAN and dates; only the key differs. Trusting it through
+        # SSL_CERT_FILE as well must not get it past the pin.
+        fake_cert = make_cert(self.dir, "lookalike", ca="FALSE")
+        fake = FakeS3(*fake_cert)
+        try:
+            replies = call_tools(
+                fake.url, fake_cert[0], self.PINNED_CALLS,
+                RUSTFS_MCP_TLS_FINGERPRINT=fingerprint(real[0]),
+            )
+        finally:
+            fake.close()
+        listing, metrics, vectors = (json.dumps(reply) for reply in replies)
+        self.assertNotIn("zz-test-bucket", listing)
+        self.assertIn("ApplicationVerificationFailure", listing)
+        self.assertIn("ApplicationVerificationFailure", metrics)
+        self.assertIn("Failed to list vector buckets", vectors)
+        self.assertEqual(fake.requests, [])
+
+    def test_bad_pin_or_plain_http_refuses_to_start(self):
+        good = "ab" * 32
+        for endpoint, value in (
+            ("https://127.0.0.1:9", ""),
+            ("https://127.0.0.1:9", "abcd"),
+            ("https://127.0.0.1:9", "zz" * 32),
+            ("http://127.0.0.1:9", good),
+        ):
+            with self.subTest(endpoint=endpoint, value=value):
+                env = {**clean_env(endpoint, None), "RUSTFS_MCP_TLS_FINGERPRINT": value}
+                result = subprocess.run([BINARY], env=env, input="", capture_output=True,
+                                        text=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("RUSTFS_MCP_TLS_FINGERPRINT", result.stderr)
 
     def test_help_does_not_print_credentials_from_the_environment(self):
         env = clean_env("https://user:pw-in-url@127.0.0.1:9", None)
