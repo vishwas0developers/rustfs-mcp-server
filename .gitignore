@@ -17,3 +17,8 @@ target/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 .idea/
 docs/*.md
+
+# Local secrets and test leftovers
+.env
+*.key
+__pycache__/
