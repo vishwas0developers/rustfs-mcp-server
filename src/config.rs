@@ -51,6 +51,7 @@ pub struct Config {
     #[arg(
         long = "access-key-id",
         env = "AWS_ACCESS_KEY_ID",
+        hide_env_values = true,
         help = "AWS Access Key ID for S3 authentication"
     )]
     pub access_key_id: Option<String>,
@@ -59,6 +60,7 @@ pub struct Config {
     #[arg(
         long = "secret-access-key",
         env = "AWS_SECRET_ACCESS_KEY",
+        hide_env_values = true,
         help = "AWS Secret Access Key for S3 authentication"
     )]
     pub secret_access_key: Option<String>,
@@ -76,6 +78,7 @@ pub struct Config {
     #[arg(
         long = "endpoint-url",
         env = "AWS_ENDPOINT_URL",
+        hide_env_values = true,
         help = "Custom S3 endpoint URL (for RustFS, MinIO, LocalStack, etc.)"
     )]
     pub endpoint_url: Option<String>,
@@ -100,6 +103,7 @@ pub struct Config {
     #[arg(
         long = "session-token",
         env = "AWS_SESSION_TOKEN",
+        hide_env_values = true,
         help = "AWS session token for temporary credentials (STS, IAM roles); optional"
     )]
     pub session_token: Option<String>,
