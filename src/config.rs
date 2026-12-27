@@ -149,6 +149,23 @@ pub struct Config {
         help = "SHA-256 fingerprint of the server's leaf certificate (64 hex digits, colons allowed). Only that certificate is accepted, in place of the chain and hostname checks; needs an https:// --endpoint-url and connects without any proxy"
     )]
     pub tls_fingerprint: Option<String>,
+
+    /// `true` serves the tools that delete or abort
+    #[arg(
+        long = "allow-delete",
+        env = "RUSTFS_MCP_DELETE",
+        default_value = "",
+        help = "'true' serves the tools that delete or abort, and the admin tools that change something; anything else hides and refuses them"
+    )]
+    pub allow_delete: String,
+
+    /// The only directory tool calls may read or write local files in
+    #[arg(
+        long = "local-dir",
+        env = "RUSTFS_MCP_LOCAL_DIR",
+        help = "Absolute directory the tools may upload from and download to; without it every call that names a local path is refused"
+    )]
+    pub local_dir: Option<String>,
 }
 
 impl Config {
@@ -341,6 +358,8 @@ impl std::fmt::Debug for Config {
             .field("allowed_buckets", &self.allowed_buckets)
             .field("denied_tools", &self.denied_tools)
             .field("tls_fingerprint", &self.tls_fingerprint)
+            .field("allow_delete", &self.allow_delete)
+            .field("local_dir", &self.local_dir)
             .finish()
     }
 }
@@ -360,6 +379,8 @@ impl Default for Config {
             allowed_buckets: Vec::new(),
             denied_tools: Vec::new(),
             tls_fingerprint: None,
+            allow_delete: String::new(),
+            local_dir: None,
         }
     }
 }

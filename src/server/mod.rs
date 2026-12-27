@@ -17,6 +17,7 @@ mod download_mode;
 mod format_error;
 mod guard;
 mod lifecycle;
+mod local_path;
 mod object_lock;
 mod ownership_controls;
 mod policy_status;
@@ -269,6 +270,17 @@ impl RustfsMcpServer {
             allowed_buckets,
             denied_tools,
         );
+        let local_dir = config
+            .local_dir
+            .as_deref()
+            .filter(|dir| !dir.is_empty())
+            .map(std::path::PathBuf::from);
+        if let Some(dir) = &local_dir
+            && !(dir.is_absolute() && dir.is_dir())
+        {
+            anyhow::bail!("RUSTFS_MCP_LOCAL_DIR must be an existing absolute directory");
+        }
+        let guard = guard.with_limits(config.allow_delete.eq_ignore_ascii_case("true"), local_dir);
 
         Ok(Self {
             s3_client,
@@ -7823,14 +7835,10 @@ impl RustfsMcpServer {
             }
         };
         let absolute = destination.to_string_lossy().into_owned();
-        tokio::task::spawn_blocking(move || {
-            staged_path
-                .persist(destination)
-                .map_err(|error| error.error)
-        })
-        .await
-        .context("Archive publication task failed")?
-        .context("Failed to publish the admin archive")?;
+        tokio::task::spawn_blocking(move || crate::s3_client::publish(staged_path, destination))
+            .await
+            .context("Archive publication task failed")?
+            .context("Failed to publish the admin archive")?;
         Ok((absolute, size))
     }
 
@@ -27945,10 +27953,11 @@ impl ServerHandler for RustfsMcpServer {
     /// every bucket a call names must be on the allowlist.
     async fn call_tool(
         &self,
-        request: rmcp::model::CallToolRequestParams,
+        mut request: rmcp::model::CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         self.guard.check_request(&request)?;
+        self.guard.confine_local_paths(&mut request)?;
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
     }
@@ -29055,6 +29064,7 @@ mod tests {
                 " delete_bucket ".to_string(),
                 "admin_delete_user".to_string(),
             ],
+            allow_delete: "true".to_string(),
             ..Config::default()
         };
 

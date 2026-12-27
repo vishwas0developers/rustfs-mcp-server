@@ -131,9 +131,7 @@ impl S3Client {
         };
         let absolute_path = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
-            staged_path
-                .persist(destination)
-                .map_err(|error| error.error)
+            super::download_object::publish(staged_path, destination)
         })
         .await
         .context("Torrent publication task failed")?

@@ -17,8 +17,12 @@
 //! `--allowed-buckets` names, and keeps the tools `--denied-tools` names out
 //! of the tool list and away from the calls.
 
+use std::path::PathBuf;
+
 use rmcp::model::{CallToolRequestParams, ErrorData, Tool};
 use serde_json::Value;
+
+use super::local_path;
 
 /// The top-level request fields of this crate's tools that name a bucket. A
 /// tool call may carry several of them (a copy names a source and a
@@ -157,6 +161,34 @@ pub(super) fn is_read_only_tool(name: &str) -> bool {
                 || NAMED_ADMIN_READ_TOOLS.contains(&name)))
 }
 
+/// Whether a tool is served only under `RUSTFS_MCP_DELETE=true`: it deletes
+/// or aborts, can make the server expire objects, or is an admin tool that
+/// changes something.
+fn requires_delete(name: &str) -> bool {
+    name.starts_with("delete_")
+        || name.starts_with("abort_")
+        || name == "untag_vector_resource"
+        || name == "put_bucket_lifecycle"
+        || (is_admin_tool(name) && !is_read_only_tool(name))
+}
+
+/// The arguments that name a file on this machine. `config_file_path` is a
+/// path on the RustFS server and is not one of them.
+const LOCAL_PATH_FIELDS: [&str; 3] = ["local_path", "local_file_path", "file_path"];
+
+/// The tools whose local path is read; every other one writes it.
+fn reads_local_file(name: &str) -> bool {
+    matches!(
+        name,
+        "upload_file"
+            | "upload_part"
+            | "admin_import_iam"
+            | "admin_import_bucket_metadata"
+            | "admin_iceberg_import_catalog_backup"
+            | "admin_iceberg_prepare_catalog_backup_object"
+    )
+}
+
 /// Whether a tool talks to the admin API. These tools are hidden and
 /// refused until `--enable-admin` is set: they need admin-grade
 /// credentials and are not S3 API calls.
@@ -204,6 +236,8 @@ pub(crate) struct ToolGuard {
     admin_enabled: bool,
     allowed_buckets: Option<Vec<String>>,
     denied_tools: Vec<String>,
+    delete_disabled: bool,
+    local_dir: Option<PathBuf>,
 }
 
 impl ToolGuard {
@@ -237,7 +271,54 @@ impl ToolGuard {
             admin_enabled,
             allowed_buckets,
             denied_tools: denied,
+            delete_disabled: false,
+            local_dir: None,
         }
+    }
+
+    /// Apply the server's delete switch and local directory. A guard without a
+    /// directory refuses every local path.
+    pub(crate) fn with_limits(mut self, allow_delete: bool, local_dir: Option<PathBuf>) -> Self {
+        self.delete_disabled = !allow_delete;
+        self.local_dir = local_dir;
+        self
+    }
+
+    /// Check the local paths a call names, and replace each with the resolved
+    /// path so the tool uses exactly what was checked.
+    pub(crate) fn confine_local_paths(
+        &self,
+        request: &mut CallToolRequestParams,
+    ) -> Result<(), ErrorData> {
+        let name = request.name.as_ref();
+        let Some(arguments) = request.arguments.as_mut() else {
+            return Ok(());
+        };
+        // `get_object` ignores `local_path` unless it downloads.
+        if name == "get_object" && arguments.get("mode").and_then(Value::as_str) != Some("download")
+        {
+            return Ok(());
+        }
+        for field in LOCAL_PATH_FIELDS {
+            let Some(Value::String(path)) = arguments.get_mut(field) else {
+                continue;
+            };
+            let refuse = |reason: String| {
+                ErrorData::invalid_params(
+                    format!("The '{field}' argument is refused: {reason}."),
+                    None,
+                )
+            };
+            let root = self.local_dir.as_deref().ok_or_else(|| {
+                refuse("local files are disabled until RUSTFS_MCP_LOCAL_DIR is set".into())
+            })?;
+            *path = local_path::confine(root, path, reads_local_file(name))
+                .map_err(refuse)?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| refuse("the path is not valid Unicode".into()))?;
+        }
+        Ok(())
     }
 
     /// Whether `--denied-tools` names this tool. Names that match no
@@ -453,6 +534,9 @@ impl ToolGuard {
         if self.bucket_allowlist_refusal(tool.name.as_ref()).is_some() {
             return false;
         }
+        if self.delete_disabled && requires_delete(tool.name.as_ref()) {
+            return false;
+        }
         !self.read_only || is_read_only_tool(tool.name.as_ref())
     }
 
@@ -518,6 +602,17 @@ impl ToolGuard {
                     None,
                 ));
             }
+        }
+
+        if self.delete_disabled && requires_delete(&request.name) {
+            return Err(ErrorData::invalid_params(
+                format!(
+                    "The '{}' tool is disabled: it deletes, aborts or changes cluster settings, \
+                     which needs RUSTFS_MCP_DELETE=true.",
+                    request.name
+                ),
+                None,
+            ));
         }
 
         if let Some(reason) = self.bucket_allowlist_refusal(&request.name) {
@@ -2276,5 +2371,86 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn test_delete_tools_need_the_delete_switch() {
+        let router = RustfsMcpServer::tool_router();
+        let guard = ToolGuard::new(false, true, Vec::new(), Vec::new()).with_limits(false, None);
+        for name in [
+            "delete_object",
+            "delete_objects",
+            "delete_object_versions",
+            "delete_bucket",
+            "delete_vectors",
+            "abort_multipart_upload",
+            "untag_vector_resource",
+            "put_bucket_lifecycle",
+            "admin_delete_user",
+            "admin_add_user",
+        ] {
+            assert!(!guard.is_tool_visible(router.get(name).unwrap()), "{name}");
+            assert!(guard.check_request(&request(name, None)).is_err(), "{name}");
+        }
+        // Whatever the router gains, no visible tool is named as a delete or
+        // an admin write.
+        for tool in router.list_all() {
+            let name = tool.name.as_ref();
+            if guard.is_tool_visible(&tool) {
+                assert!(
+                    !name.contains("delete_") && !name.contains("abort_"),
+                    "{name}"
+                );
+                assert!(!is_admin_tool(name) || is_read_only_tool(name), "{name}");
+            }
+        }
+        for name in [
+            "upload_file",
+            "put_bucket_policy",
+            "create_bucket",
+            "admin_server_info",
+        ] {
+            assert!(guard.is_tool_visible(router.get(name).unwrap()), "{name}");
+        }
+        let allowed = ToolGuard::new(false, true, Vec::new(), Vec::new()).with_limits(true, None);
+        for tool in router.list_all() {
+            assert!(allowed.is_tool_visible(&tool), "{}", tool.name);
+        }
+    }
+
+    #[test]
+    fn test_local_paths_are_refused_without_a_directory_and_confined_with_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("new.bin");
+        let target = target.to_str().unwrap();
+        let download = || {
+            request(
+                "get_object",
+                Some(arguments(&[("mode", "download"), ("local_path", target)])),
+            )
+        };
+        let closed = ToolGuard::new(false, false, Vec::new(), Vec::new());
+        assert!(closed.confine_local_paths(&mut download()).is_err());
+        // In-memory reads ignore the path.
+        let mut read = request("get_object", Some(arguments(&[("local_path", target)])));
+        assert!(closed.confine_local_paths(&mut read).is_ok());
+
+        let open = closed.with_limits(false, Some(dir.path().to_path_buf()));
+        let mut call = download();
+        open.confine_local_paths(&mut call).unwrap();
+        let resolved = call.arguments.unwrap()["local_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            std::path::Path::new(&resolved),
+            std::fs::canonicalize(dir.path()).unwrap().join("new.bin")
+        );
+        // An upload needs an existing file.
+        let mut upload = request(
+            "upload_file",
+            Some(arguments(&[("local_file_path", target)])),
+        );
+        assert!(open.confine_local_paths(&mut upload).is_err());
     }
 }

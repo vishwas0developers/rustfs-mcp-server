@@ -37,6 +37,7 @@ async fn main() -> Result<()> {
     }
 
     config.log_configuration();
+    rustfs_mcp::s3_client::keep_existing_files();
 
     if let Err(e) = run_server(config).await {
         error!("Server error: {}", e);

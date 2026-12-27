@@ -17,6 +17,7 @@ use std::{
     fs::Permissions,
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncWriteExt, BufWriter};
@@ -107,9 +108,7 @@ impl S3Client {
 
         let absolute_path = destination.to_string_lossy().into_owned();
         tokio::task::spawn_blocking(move || {
-            staged_path
-                .persist(destination)
-                .map_err(|error| error.error)
+            super::download_object::publish(staged_path, destination)
         })
         .await
         .context("Download publication task failed")?
@@ -122,6 +121,24 @@ impl S3Client {
 
         Ok((total_bytes, absolute_path, checksum))
     }
+}
+
+static KEEP_EXISTING_FILES: AtomicBool = AtomicBool::new(false);
+
+/// Make every download from now on fail rather than replace an existing file,
+/// including one created after the path was checked. The binary sets this.
+pub fn keep_existing_files() {
+    KEEP_EXISTING_FILES.store(true, Ordering::Relaxed);
+}
+
+/// Move a finished staged download to its destination.
+pub(crate) fn publish(staged: tempfile::TempPath, destination: PathBuf) -> std::io::Result<()> {
+    if KEEP_EXISTING_FILES.load(Ordering::Relaxed) {
+        staged.persist_noclobber(destination)
+    } else {
+        staged.persist(destination)
+    }
+    .map_err(|error| error.error)
 }
 
 /// Remove a staged temporary file on the blocking pool so async worker threads

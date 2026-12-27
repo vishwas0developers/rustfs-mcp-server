@@ -1,9 +1,9 @@
-# RustFS MCP server: read stage
+# RustFS MCP server (read-only by default)
 
 ## Source
 
 - Repository: https://github.com/rustfs/mcp (push URL disabled)
-- Version: release tag `v0.9.6`, commit `8c8fc8c188e2339b120aa659bb4be776ec236eba`, local branch `local`
+- Version: release tag `v0.9.6`, commit `8c8fc8c188e2339b120aa659bb4be776ec236eba`, our branch `workspace-custom`. `origin` is our fork; pushing to `upstream` is disabled
 - Local changes: `--help` no longer prints credential values (`src/config.rs`); certificate pinning (`src/tls_pin.rs`); `launch.js`, `tests/stage_read.py`, `.env.example`, this file.
 
 ## Build
@@ -18,7 +18,7 @@ Copy `.env.example` to `.env` and fill it in, then:
 
     node --env-file=<server-mcp>\rustfs-mcp-server\.env <server-mcp>\rustfs-mcp-server\launch.js
 
-`launch.js` always passes `--read-only` and keeps the admin tools off. A variable already set in the parent process wins over `.env`.
+Unless `RUSTFS_MCP_WRITE=true` (see "Write mode"), `launch.js` passes `--read-only` and keeps the admin tools off. A variable already set in the parent process wins over `.env`.
 Do not start the bare `.exe` against a real server: it is **not** read-only by default.
 Never pass keys as command-line arguments. Do not set `RUST_LOG` to a global `debug` or `trace`: the AWS libraries can then log signed headers, session token included.
 Without a pin the S3 client honours `HTTP_PROXY`/`HTTPS_PROXY`.
@@ -93,6 +93,23 @@ This policy has not yet been applied to the real server.
 
 Both need `openssl` on PATH (Git Bash provides it; `cargo test` uses it for the pinning test). `stage_read.py` also needs `node` and a release build. Tests use only 127.0.0.1.
 
+## Write mode
+
+Each switch is on only when its value is `true` (any letter case).
+
+| Variable | Effect |
+|---|---|
+| `RUSTFS_MCP_WRITE` | Drops `--read-only` and turns on the admin **read** tools (`launch.js` only). `RUSTFS_MCP_READ_ONLY=true`, if set, still wins |
+| `RUSTFS_MCP_DELETE` | Also serves `delete_*`, `abort_*`, `untag_vector_resource`, `put_bucket_lifecycle` (it can expire objects) and the admin tools that change something. Without it they are hidden and refused by the server |
+| `RUSTFS_MCP_LOCAL_DIR` | The only directory for local files: an existing absolute path |
+
+`RUSTFS_MCP_DELETE` and `RUSTFS_MCP_LOCAL_DIR` are enforced by the binary itself; without `launch.js` it is still not read-only by default.
+
 ## Before switching writes on
 
-Upload tools read any file this process can read (`src/s3_client/upload_file.rs`), including `.env`, and download tools write or overwrite any path (`src/s3_client/download_object.rs`). There is no directory limit. Read-only mode disables both; add a limit before enabling writes.
+- Set `RUSTFS_MCP_LOCAL_DIR` to a new, empty folder used for nothing else. Without it every call that names a local path is refused (`upload_file`, `upload_part`, `get_object` download, `get_object_torrent`, admin archive imports and exports).
+- Paths must be absolute and, after links and junctions are resolved, inside that folder. `..`, UNC and `\\?\` paths, `file:stream` names, names ending in a dot or space and names starting with `.env` are refused. A download never replaces an existing file, and its parent folder must already exist.
+- The check cannot see a hard link to a file elsewhere, or a folder swapped for a junction between the check and the use. Keep untrusted programs out of the folder.
+- Write mode still overwrites stored data: uploads and copies replace objects, and `put_*` replaces settings (suspending versioning included). Only deleting and aborting need `RUSTFS_MCP_DELETE`.
+- Admin reads return whatever the server answers, configuration included.
+- Replace the read-only key policy below with one that grants only the writes you want.

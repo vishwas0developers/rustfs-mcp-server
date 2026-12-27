@@ -231,6 +231,56 @@ class StageReadTest(unittest.TestCase):
         self.assertIn("admin API tools are disabled", replies[2]["error"]["message"])
         self.assertEqual(fake.requests, ["GET"])
 
+    def test_launcher_write_mode_limits_deletes_and_local_paths(self):
+        cert = make_cert(self.dir, "write")
+        allowed = self.dir / "allowed"
+        allowed.mkdir()
+        inside = allowed / "up.txt"
+        inside.write_text("x")
+        outside = self.dir / "outside.txt"
+        outside.write_text("x")
+        object_args = {"bucket_name": "zz-test-bucket", "object_key": "k"}
+        upload = lambda path: ("upload_file", {**object_args, "local_file_path": str(path)})
+        download = lambda path: ("get_object", {**object_args, "mode": "download", "local_path": str(path)})
+        delete = ("delete_object", object_args)
+
+        def run(calls, **env):
+            fake = FakeS3(*cert)
+            try:
+                replies = call_tools(
+                    fake.url, cert[0], calls, command=("node", str(ROOT / "launch.js")),
+                    RUSTFS_MCP_TLS_FINGERPRINT=fingerprint(cert[0]),
+                    **{"RUSTFS_MCP_READ_ONLY": "false", **env},
+                )
+            finally:
+                fake.close()
+            return [json.dumps(reply) for reply in replies], fake.requests
+
+        replies, requests = run(
+            [delete, ("admin_add_user", {}), upload(outside), download(inside)],
+            RUSTFS_MCP_WRITE="true", RUSTFS_MCP_LOCAL_DIR=str(allowed),
+        )
+        self.assertIn("RUSTFS_MCP_DELETE=true", replies[0])
+        self.assertIn("RUSTFS_MCP_DELETE=true", replies[1])
+        self.assertIn("outside RUSTFS_MCP_LOCAL_DIR", replies[2])
+        self.assertIn("never overwritten", replies[3])
+        self.assertEqual(requests, [])
+
+        _, requests = run(
+            [upload(inside)], RUSTFS_MCP_WRITE="TRUE", RUSTFS_MCP_LOCAL_DIR=str(allowed))
+        self.assertEqual(requests, ["PUT"])
+
+        replies, requests = run([upload(inside)], RUSTFS_MCP_WRITE="true")
+        self.assertIn("until RUSTFS_MCP_LOCAL_DIR is set", replies[0])
+        self.assertEqual(requests, [])
+
+        _, requests = run([delete], RUSTFS_MCP_WRITE="true", RUSTFS_MCP_DELETE="true")
+        self.assertEqual(requests, ["DELETE"])
+
+        replies, requests = run([delete], RUSTFS_MCP_WRITE="1", RUSTFS_MCP_DELETE="true")
+        self.assertIn("read-only mode", replies[0])
+        self.assertEqual(requests, [])
+
     def test_launcher_refuses_to_start_without_a_pin(self):
         result = subprocess.run(
             ["node", str(ROOT / "launch.js")], env=clean_env("https://127.0.0.1:9", None),
